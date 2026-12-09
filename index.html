@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta name="theme-color" content="#111111">
+<title>null0s remote</title>
+<style>
+  :root { --bg:#111; --panel:#181818; --line:#2a2a2a; --fg:#d6d6d6; --dim:#7a7a7a; --acc:#f0a04b; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { margin:0; background:var(--bg); color:var(--fg); height:100%;
+    font:14px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+  body { user-select:none; -webkit-user-select:none; touch-action:manipulation; }
+  main { max-width:440px; margin:0 auto; padding:16px; display:flex; flex-direction:column; gap:14px; }
+  header { display:flex; justify-content:space-between; align-items:baseline;
+    border-bottom:2px solid var(--fg); padding-bottom:6px; }
+  h1 { margin:0; font-size:15px; letter-spacing:.08em; text-transform:uppercase; }
+  #st { color:var(--dim); font-size:12px; }
+  #st.on { color:var(--acc); }
+  .screen { background:#000; border:1px solid var(--line); border-radius:4px; padding:8px; }
+  canvas { width:100%; image-rendering:pixelated; image-rendering:crisp-edges; display:block; aspect-ratio:2/1; }
+  button { font:inherit; color:var(--fg); background:var(--panel); border:1px solid var(--line);
+    border-radius:4px; padding:0; cursor:pointer; }
+  button.down { background:var(--line); border-color:var(--acc); color:var(--acc); }
+  #connect { padding:12px; border-color:var(--acc); color:var(--acc); }
+  .pad { display:grid; grid-template-columns:1fr 1.15fr 1fr; gap:14px; align-items:center; }
+  .dpad { display:grid; grid-template-columns:repeat(3, 1fr); grid-template-rows:repeat(3, 1fr);
+    aspect-ratio:1; gap:4px; grid-column:1 / span 2; }
+  .dpad button { font-size:18px; }
+  #b-up { grid-area:1/2; } #b-left { grid-area:2/1; } #b-ok { grid-area:2/2; font-size:13px; }
+  #b-right { grid-area:2/3; } #b-down { grid-area:3/2; }
+  .side { display:flex; flex-direction:column; gap:8px; }
+  .side button { height:52px; font-size:13px; }
+  #b-back { border-color:#444; }
+  .row { display:flex; gap:6px; }
+  input { font:inherit; color:var(--fg); background:var(--panel); border:1px solid var(--line);
+    border-radius:4px; padding:10px; flex:1; min-width:0; }
+  input:focus { outline:1px solid var(--acc); }
+  .hint { color:var(--dim); font-size:12px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>null0s</h1><span id="st">not connected</span></header>
+
+  <button id="connect">connect over bluetooth</button>
+  <p class="hint" id="nobt" hidden>This browser has no Web Bluetooth. Use Chrome on Android
+    (or a desktop Chrome / Edge), or the Bluefy browser on iPhone.</p>
+
+  <form class="row" id="pinbox" hidden>
+    <input id="pin" inputmode="numeric" maxlength="4" placeholder="code on the null0s screen" autocomplete="off">
+    <button style="padding:0 16px">ok</button>
+  </form>
+
+  <div class="screen"><canvas id="cv" width="128" height="64"></canvas></div>
+
+  <div class="pad">
+    <div class="dpad">
+      <button id="b-up" data-k="up">&#9650;</button>
+      <button id="b-left" data-k="left">&#9664;</button>
+      <button id="b-ok" data-k="ok">OK</button>
+      <button id="b-right" data-k="right">&#9654;</button>
+      <button id="b-down" data-k="down">&#9660;</button>
+    </div>
+    <div class="side">
+      <button data-k="k3">K3</button>
+      <button data-k="k2">K2</button>
+      <button id="b-back" data-k="back">BACK</button>
+    </div>
+  </div>
+
+  <form class="row" id="typebox">
+    <input id="txt" placeholder="type into null0s (on-screen keyboard open)" autocomplete="off">
+    <button style="padding:0 16px">send</button>
+  </form>
+  <p class="hint">hold BACK = home. arrows / enter / esc on a keyboard work too.</p>
+</main>
+<script>
+var SVC = "6e30b5e0-0d1e-4c51-9a2f-6e756c6c3073",
+    KEY = "6e30b5e1-0d1e-4c51-9a2f-6e756c6c3073",
+    SCR = "6e30b5e2-0d1e-4c51-9a2f-6e756c6c3073";
+var $ = function (id) { return document.getElementById(id); };
+var dev = null, keyCh = null, scrCh = null, chain = Promise.resolve();
+var cv = $("cv"), ctx = cv.getContext("2d"), img = ctx.createImageData(128, 64), buf = new Uint8Array(1024);
+var enc = new TextEncoder();
+
+function status(t, on) { $("st").textContent = t; $("st").className = on ? "on" : ""; }
+
+function draw() {
+  var d = img.data;
+  for (var i = 0; i < 8192; i++) {
+    var on = buf[i >> 3] & (0x80 >> (i & 7)), p = i * 4;
+    d[p] = on ? 235 : 0; d[p + 1] = on ? 240 : 0; d[p + 2] = on ? 255 : 0; d[p + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+draw();
+
+function send(text) {                      // one write at a time: GATT doesn't queue for us
+  if (!keyCh) return chain;
+  chain = chain.then(function () {
+    var v = enc.encode(text);
+    return (keyCh.writeValueWithoutResponse ? keyCh.writeValueWithoutResponse(v) : keyCh.writeValue(v));
+  }).catch(function () {});
+  return chain;
+}
+
+function onFrame(e) {
+  var v = new Uint8Array(e.target.value.buffer), i = v[0];
+  if (i < 16) buf.set(v.subarray(1, 65), i * 64);
+  if (i === 15) draw();
+}
+
+function auth(pin) {
+  return send("auth:" + pin).then(function () { return keyCh.readValue(); }).then(function (v) {
+    var ok = new TextDecoder().decode(v) === "ok";
+    if (ok) {
+      localStorage.setItem("n0pin", pin);
+      $("pinbox").hidden = true;
+      status("connected", true);
+      return scrCh.startNotifications();
+    }
+    $("pinbox").hidden = false;
+    status("enter the code");
+    $("pin").focus();
+  });
+}
+
+$("connect").onclick = function () {
+  if (!navigator.bluetooth) { $("nobt").hidden = false; return; }
+  navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] }).then(function (d) {
+    dev = d;
+    dev.addEventListener("gattserverdisconnected", function () {
+      keyCh = scrCh = null; status("disconnected"); $("connect").hidden = false;
+    });
+    status("connecting...");
+    return dev.gatt.connect();
+  }).then(function (g) { return g.getPrimaryService(SVC); }).then(function (s) {
+    return Promise.all([s.getCharacteristic(KEY), s.getCharacteristic(SCR)]);
+  }).then(function (cs) {
+    keyCh = cs[0]; scrCh = cs[1];
+    scrCh.addEventListener("characteristicvaluechanged", onFrame);
+    $("connect").hidden = true;
+    return auth(localStorage.getItem("n0pin") || "");
+  }).catch(function (e) { status(String(e.message || e).slice(0, 40)); });
+};
+
+$("pinbox").onsubmit = function (e) { e.preventDefault(); auth($("pin").value.trim()); };
+
+$("typebox").onsubmit = function (e) {
+  e.preventDefault();
+  var t = $("txt").value;
+  for (var i = 0; i < t.length; i++) send("chr:" + t[i]);
+  $("txt").value = "";
+};
+
+// buttons: press / hold. arrows send "+k" (held, for the mouse) and repeat up/down like the HAT
+document.querySelectorAll("[data-k]").forEach(function (b) {
+  var k = b.dataset.k, timer = null, homeT = null, arrow = /^(up|down|left|right)$/.test(k);
+  function press(e) {
+    e.preventDefault();
+    if (b.classList.contains("down")) return;
+    b.classList.add("down");
+    if (navigator.vibrate) navigator.vibrate(8);
+    send(arrow ? "+" + k : k);
+    if (k === "up" || k === "down") {
+      timer = setTimeout(function rep() { send(k); timer = setTimeout(rep, 110); }, 400);
+    }
+    if (k === "back") homeT = setTimeout(function () { send("home"); }, 700);
+  }
+  function release() {
+    if (!b.classList.contains("down")) return;
+    b.classList.remove("down");
+    clearTimeout(timer); clearTimeout(homeT);
+    if (arrow) send("-" + k);
+  }
+  b.addEventListener("pointerdown", press);
+  b.addEventListener("pointerup", release);
+  b.addEventListener("pointerleave", release);
+  b.addEventListener("pointercancel", release);
+  b.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+});
+
+var KB = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
+           Enter: "ok", Escape: "back", "2": "k2", "3": "k3" };
+document.addEventListener("keydown", function (e) {
+  if (document.activeElement.tagName === "INPUT") return;
+  var k = KB[e.key];
+  if (!k) return;
+  e.preventDefault();
+  if (e.repeat) { if (k === "up" || k === "down") send(k); return; }
+  send(/^(up|down|left|right)$/.test(k) ? "+" + k : k);
+});
+document.addEventListener("keyup", function (e) {
+  var k = KB[e.key];
+  if (k && /^(up|down|left|right)$/.test(k)) send("-" + k);
+});
+</script>
+</body>
+</html>
